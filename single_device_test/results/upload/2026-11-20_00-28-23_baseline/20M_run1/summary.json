@@ -1,0 +1,23 @@
+{
+  "run_id": "2026-11-20_00-28-23_baseline/20M_run1",
+  "label": "baseline",
+  "wall_time": "2026-11-20T00:28:29",
+  "protocol": "UDP",
+  "target_mbps": 20.0,
+  "packet_bytes": 1200,
+  "duration_s": 15.0,
+  "goodput_mbps": 20.0,
+  "goodput_p10_mbps": 19.91,
+  "goodput_median_mbps": 20.0,
+  "goodput_p90_mbps": 20.09,
+  "goodput_stdev_mbps": 0.21,
+  "throughput_mbps": 20.0,
+  "packets_sent": 31251,
+  "packets_lost": 0,
+  "loss_pct": 0.0,
+  "loss_max_1s_pct": 0,
+  "out_of_order": 0,
+  "jitter_ms": 0.424,
+  "jitter_median_1s_ms": 0.429,
+  "jitter_max_1s_ms": 1.744
+}

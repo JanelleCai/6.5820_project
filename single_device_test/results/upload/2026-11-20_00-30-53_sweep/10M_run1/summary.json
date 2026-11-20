@@ -1,0 +1,23 @@
+{
+  "run_id": "2026-11-20_00-30-53_sweep/10M_run1",
+  "label": "sweep",
+  "wall_time": "2026-11-20T00:31:27",
+  "protocol": "UDP",
+  "target_mbps": 10.0,
+  "packet_bytes": 1200,
+  "duration_s": 15.0,
+  "goodput_mbps": 10.01,
+  "goodput_p10_mbps": 9.97,
+  "goodput_median_mbps": 10.0,
+  "goodput_p90_mbps": 10.04,
+  "goodput_stdev_mbps": 0.04,
+  "throughput_mbps": 10.01,
+  "packets_sent": 15644,
+  "packets_lost": 0,
+  "loss_pct": 0.0,
+  "loss_max_1s_pct": 0,
+  "out_of_order": 0,
+  "jitter_ms": 0.513,
+  "jitter_median_1s_ms": 0.567,
+  "jitter_max_1s_ms": 0.809
+}

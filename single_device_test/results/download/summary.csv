@@ -1,0 +1,4 @@
+run_id,label,wall_time,protocol,reverse,streams,duration_s,total_MB,mean_mbps,p10_mbps,median_mbps,p90_mbps,min_mbps,max_mbps,stdev_mbps,cov,idle_rtt_median_ms,loaded_rtt_median_ms,loaded_rtt_p95_ms,loaded_rtt_max_ms,added_delay_ms,idle_ping_loss_pct,loaded_ping_loss_pct,ap_signal_dbm,ap_tx_bitrate_mbps,ap_tx_packets,ap_tx_retries,ap_tx_failed,ap_retry_pct
+2026-11-20_00-07-50_baseline/run1,baseline,2026-11-20T00:07:57,TCP,1,1,15.0,43.52,23.21,19.95,24.14,26.94,17.56,28.31,3.26,0.14,5.0,8.0,41.0,58.0,3.0,0.0,3.2,,,,,,
+2026-11-20_00-07-50_baseline/run2,baseline,2026-11-20T00:08:35,TCP,1,1,15.0,36.31,19.37,17.15,19.95,21.64,16.79,22.4,1.84,0.095,7.0,6.0,42.0,82.0,-1.0,0.0,0.0,,,,,,
+2026-11-20_00-07-50_baseline/run3,baseline,2026-11-20T00:09:15,TCP,1,1,15.0,36.57,19.51,16.24,18.94,23.64,15.75,25.29,2.91,0.149,4.0,8.5,25.0,47.0,4.5,0.0,1.5,,,,,,
