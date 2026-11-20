@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Turn the recordings of one or more runs into per-second tables and plots.
+
+  python3 analyze.py runs/v4_burst                 # one run  -> timeline.png
+  python3 analyze.py --sweep runs/v0 runs/v1 ...   # many runs -> sweep.png
+  (optional) runs/<run>/roles.csv or ./roles.csv:  mac,role   role = streamer|viewer|chat
+
+Traffic classes are separated by port (see run_server.sh):
+  streamer upload  = packets TO   port 5201          (client -> server)
+  viewer download  = packets FROM ports 5210-5229    (server -> viewer)
+  chat             = UDP port 9999, RTT from chat.csv
+All times come from the server laptop's clock, so no cross-device sync is needed.
+
+Requires: pip install dpkt pandas matplotlib
+"""
+import argparse, glob, json, os, socket, sys
+import dpkt
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+STREAMER_PORT = 5201
+VIEWER_PORTS = range(5210, 5230)
+CHAT_PORT = 9999
+
+# Colour follows the traffic class everywhere (validated categorical slots 1-3)
+C = {"streamer": "#2a78d6", "viewer": "#eb6834", "chat": "#1baf7a"}
+INK, INK2, GRID = "#1f1f1e", "#6b6a64", "#e4e3de"
+
+# Drop-off rules (tune to your project's QoE targets)
+STREAMER_FRAC = 0.90    # streamer goodput below 90% of its target rate ...
+STREAMER_LOSS = 2.0     # ... or loss above 2% ...
+SUSTAIN = 3             # ... for 3 consecutive seconds
+CHAT_FACTOR = 2.0       # chat p50 RTT above 2x its pre-viewer baseline (and +20 ms)
+
+
+# ---------------------------------------------------------------- loading
+def read_pcap(path):
+    """-> DataFrame t, cls, key, bytes  (one row per packet)."""
+    rows = []
+    with open(path, "rb") as f:
+        try:
+            rdr = dpkt.pcap.Reader(f)
+        except ValueError:
+            f.seek(0); rdr = dpkt.pcapng.Reader(f)
+        dl = rdr.datalink()
+        for ts, buf in rdr:
+            try:
+                ip = (dpkt.ethernet.Ethernet(buf).data if dl == dpkt.pcap.DLT_EN10MB
+                      else dpkt.sll.SLL(buf).data if dl == 113 else dpkt.ip.IP(buf))
+                if not isinstance(ip, dpkt.ip.IP):
+                    continue
+                l4 = ip.data
+                if not isinstance(l4, (dpkt.udp.UDP, dpkt.tcp.TCP)):
+                    continue
+                sp, dp, n = l4.sport, l4.dport, ip.len
+            except Exception:
+                continue
+            if dp == STREAMER_PORT:
+                rows.append((ts, "streamer", socket.inet_ntoa(ip.src), n))
+            elif sp in VIEWER_PORTS:
+                rows.append((ts, "viewer", f"{socket.inet_ntoa(ip.dst)}:{sp}", n))
+            elif CHAT_PORT in (sp, dp):
+                rows.append((ts, "chat", "", n))
+    return pd.DataFrame(rows, columns=["t", "cls", "key", "bytes"])
+
+
+def read_streamer_json(path):
+    """iperf3 server-side JSON (receiver) -> t, goodput_mbps, loss_pct, jitter_ms"""
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return None
+    txt = open(path).read()
+    dec, i, objs = json.JSONDecoder(), 0, []
+    while i < len(txt):                      # file may hold several JSON objects
+        txt_i = txt[i:].lstrip()
+        if not txt_i: break
+        o, n = dec.raw_decode(txt_i); objs.append(o); i = len(txt) - len(txt_i) + n
+    rows = []
+    for o in objs:
+        t0 = o["start"]["timestamp"]["timesecs"]
+        for iv in o.get("intervals", []):
+            s = iv["sum"]
+            rows.append((t0 + s["end"], s["bits_per_second"] / 1e6,
+                         s.get("lost_percent", np.nan), s.get("jitter_ms", np.nan)))
+    return pd.DataFrame(rows, columns=["t", "goodput_mbps", "loss_pct", "jitter_ms"])
+
+
+def load_roles(run):
+    for p in (os.path.join(run, "roles.csv"), "roles.csv"):
+        if os.path.exists(p):
+            r = pd.read_csv(p)
+            return dict(zip(r["mac"].str.lower(), r["role"]))
+    return {}
+
+
+def per_second(run):
+    """Build the 1-second table for one run."""
+    meta = json.load(open(os.path.join(run, "meta.json")))
+    pk = read_pcap(os.path.join(run, "server.pcap"))
+    t0 = np.floor(pk["t"].min()) if len(pk) else meta["start"]
+    pk["s"] = np.floor(pk["t"] - t0).astype(int)
+    thr = (pk.pivot_table(index="s", columns="cls", values="bytes", aggfunc="sum", fill_value=0)
+             * 8 / 1e6)
+    df = pd.DataFrame(index=pd.RangeIndex(0, int(pk["s"].max()) + 1 if len(pk) else 1, name="s"))
+    for c in ("streamer", "viewer", "chat"):
+        df[f"{c}_mbps"] = thr[c] if c in thr else 0.0
+    df = df.fillna(0.0)
+    df["viewer_flows"] = (pk[pk.cls == "viewer"].groupby("s")["key"].nunique()
+                          .reindex(df.index, fill_value=0))
+
+    sj = read_streamer_json(os.path.join(run, "streamer_iperf.json"))
+    if sj is not None and len(sj):
+        sj["s"] = np.floor(sj["t"] - t0 - 0.5).astype(int)
+        sj = sj.groupby("s").mean()
+        for c in ("goodput_mbps", "loss_pct", "jitter_ms"):
+            df[f"streamer_{c}"] = sj[c].reindex(df.index)
+
+    cp = os.path.join(run, "chat.csv")
+    if os.path.exists(cp):
+        ch = pd.read_csv(cp)
+        ch["s"] = np.floor(ch["t_send"] - t0).astype(int)
+        g = ch.groupby("s")["rtt_ms"]
+        df["chat_rtt_p50"] = g.median().reindex(df.index)
+        df["chat_rtt_p95"] = g.quantile(0.95).reindex(df.index)
+        df["chat_loss_pct"] = (ch["rtt_ms"].isna().groupby(ch["s"]).mean() * 100).reindex(df.index)
+
+    sv = os.path.join(run, "ap_survey.csv")
+    if os.path.exists(sv):
+        a = pd.read_csv(sv).dropna()
+        if len(a) > 1:
+            d = a.diff().iloc[1:]
+            busy = (d["busy_ms"] / d["active_ms"].replace(0, np.nan) * 100).clip(0, 100)
+            s = np.floor(a["t"].iloc[1:] - t0).astype(int)
+            df["chan_busy_pct"] = pd.Series(busy.values, index=s.values).groupby(level=0).mean().reindex(df.index)
+
+    st = os.path.join(run, "ap_sta.csv")
+    roles = load_roles(run)
+    if os.path.exists(st) and roles:
+        a = pd.read_csv(st)
+        a["role"] = a["mac"].str.lower().map(roles)
+        a = a.dropna(subset=["role"]).sort_values(["mac", "t"])
+        for col in ("rx_bytes", "tx_bytes", "tx_retries"):
+            a["d_" + col] = a.groupby("mac")[col].diff()
+        # rough airtime: bytes / PHY rate (ignores preambles, ACKs, contention)
+        a["air"] = (a["d_tx_bytes"] * 8 / (a["tx_bitrate_mbps"] * 1e6) +
+                    a["d_rx_bytes"] * 8 / (a["rx_bitrate_mbps"] * 1e6)) * 100
+        a["s"] = np.floor(a["t"] - t0).astype(int)
+        air = a.pivot_table(index="s", columns="role", values="air", aggfunc="sum")
+        for r in air.columns:
+            df[f"airtime_{r}_pct"] = air[r].reindex(df.index)
+    return df, meta
+
+
+# --------------------------------------------------------- drop-off detection
+def first_sustained(mask, n=SUSTAIN):
+    run = mask.astype(int).groupby((~mask).cumsum()).cumsum()
+    hit = run[run >= n]
+    return int(hit.index[0]) - n + 1 if len(hit) else None
+
+
+def events(df, meta):
+    ev = {}
+    on = df.index[df["viewer_mbps"] > 1.0]
+    ev["viewers_on"] = int(on[0]) if len(on) else None
+    target = meta.get("streamer_mbps", 6)
+    gp = df.get("streamer_goodput_mbps", df["streamer_mbps"])
+    active = df.index >= (gp > 0.2 * target).idxmax() + 2      # skip ramp-up
+    bad = ((gp < STREAMER_FRAC * target) |
+           (df.get("streamer_loss_pct", pd.Series(0, index=df.index)) > STREAMER_LOSS)) & active
+    bad &= df.index < df.index[gp > 0.2 * target].max() - 1  # skip ramp-down
+    ev["streamer_drop"] = first_sustained(pd.Series(bad, index=df.index))
+    if "chat_rtt_p50" in df:
+        base_win = df.loc[: (ev["viewers_on"] or len(df)) - 1, "chat_rtt_p50"].dropna()
+        base = base_win.median() if len(base_win) else df["chat_rtt_p50"].median()
+        thr = max(CHAT_FACTOR * base, base + 20)
+        ev["chat_baseline_ms"], ev["chat_threshold_ms"] = base, thr
+        ev["chat_drop"] = first_sustained((df["chat_rtt_p50"] > thr) |
+                                          (df.get("chat_loss_pct", 0) > 10))
+    return ev
+
+
+# ------------------------------------------------------------------ plotting
+def style(ax, title):
+    ax.set_title(title, loc="left", fontsize=10.5, color=INK, pad=6)
+    for s in ("top", "right"): ax.spines[s].set_visible(False)
+    for s in ("left", "bottom"): ax.spines[s].set_color(GRID)
+    ax.tick_params(colors=INK2, labelsize=8.5, length=0)
+    ax.grid(axis="y", color=GRID, lw=0.8); ax.set_axisbelow(True)
+
+
+def vline(ax, x, label, top=False):
+    if x is None: return
+    ax.axvline(x, color=INK2, lw=1, ls=(0, (3, 3)))
+    if top:
+        ax.annotate(label, (x, 1), xycoords=("data", "axes fraction"), xytext=(3, 2),
+                    textcoords="offset points", fontsize=8, color=INK, va="bottom")
+
+
+def endlabel(ax, x, y, text, color):
+    ax.annotate(text, (x, y), xytext=(4, 0), textcoords="offset points",
+                fontsize=8.5, color=INK, va="center")
+    ax.plot([x], [y], "o", ms=4, color=color)
+
+
+def plot_timeline(df, meta, ev, out):
+    has_air = any(c.startswith("airtime_") for c in df)
+    n = 4 if ("chan_busy_pct" in df or has_air) else 3
+    fig, axs = plt.subplots(n, 1, figsize=(10, 2.3 * n + 0.8), sharex=True)
+    x = df.index.values
+    target = meta.get("streamer_mbps", 6)
+    gp = df.get("streamer_goodput_mbps", df["streamer_mbps"])
+
+    ax = axs[0]; style(ax, "Throughput by class (Mbps)")
+    ax.plot(x, gp, color=C["streamer"], lw=2, label="Streamer upload (goodput)")
+    ax.plot(x, df["viewer_mbps"], color=C["viewer"], lw=2, label="Viewer download (total)")
+    ax.axhline(target, color=C["streamer"], lw=1, ls=(0, (1, 2)))
+    ax.annotate(f"streamer target {target} Mbps", (0, target), xytext=(2, 3),
+                textcoords="offset points", fontsize=8, color=INK2)
+    ax.legend(loc="upper right", fontsize=8, frameon=False, ncol=2)
+    ax.set_ylim(bottom=0)
+
+    ax = axs[1]; style(ax, "Streamer packet loss (%)")
+    if "streamer_loss_pct" in df:
+        ax.plot(x, df["streamer_loss_pct"], color=C["streamer"], lw=2)
+    ax.axhline(STREAMER_LOSS, color=INK2, lw=0.8, ls=(0, (1, 2)))
+    ax.set_ylim(bottom=0)
+
+    ax = axs[2]; style(ax, "Chat message round-trip time (ms, log scale)")
+    if "chat_rtt_p50" in df:
+        ax.plot(x, df["chat_rtt_p50"], color=C["chat"], lw=2, label="median")
+        ax.plot(x, df["chat_rtt_p95"], color=C["chat"], lw=1, ls=(0, (4, 2)), label="95th pct")
+        lost = df.index[df.get("chat_loss_pct", pd.Series(0, index=df.index)) > 0]
+        if len(lost):
+            ax.plot(lost, [df["chat_rtt_p95"].max() * 1.3] * len(lost), "x", ms=5,
+                    color=INK, label="probes lost")
+        ax.set_yscale("log")
+        ax.legend(loc="upper left", fontsize=8, frameon=False, ncol=3)
+
+    if n == 4:
+        ax = axs[3]; style(ax, "Channel airtime (% of each second)")
+        for lo, hi, lab in ((30, 84, "moderate"), (84, 100, "high")):
+            ax.axhspan(lo, hi, color=INK2, alpha=0.06 if lab == "moderate" else 0.12, lw=0)
+            ax.annotate(f"{lab} congestion (Jardosh)", (0, hi), xytext=(2, -10),
+                        textcoords="offset points", fontsize=7.5, color=INK2)
+        if "chan_busy_pct" in df:
+            ax.plot(x, df["chan_busy_pct"], color=INK, lw=2, label="channel busy (AP survey)")
+        for r in ("streamer", "viewer", "chat"):
+            if f"airtime_{r}_pct" in df:
+                ax.plot(x, df[f"airtime_{r}_pct"], color=C[r], lw=1.2, ls=(0, (4, 2)),
+                        label=f"{r} stations (est.)")
+        ax.set_ylim(0, 100); ax.legend(loc="upper right", fontsize=8, frameon=False, ncol=2)
+
+    axs[0].set_ylim(0, max(gp.max(), df["viewer_mbps"].max(), target) * 1.3)
+    for ax in axs:
+        vline(ax, ev.get("viewers_on"), "")
+        for key in ("streamer_drop", "chat_drop"):
+            if ev.get(key) is not None:
+                ax.axvline(ev[key], color=C[key.split("_")[0]], lw=1.2, alpha=0.8)
+    fmt = lambda k: "—" if ev.get(k) is None else f"{ev[k]} s"
+    sub = (f"viewers start (dashed): {fmt('viewers_on')}    ·    streamer degrades (blue line): "
+           f"{fmt('streamer_drop')}    ·    chat degrades (green line): {fmt('chat_drop')}")
+    axs[-1].set_xlabel("seconds since capture start", fontsize=9, color=INK2)
+    fig.suptitle(f"Run: {meta.get('run')}  ·  {meta.get('viewer_streams', '?')} viewer streams",
+                 x=0.01, y=0.995, ha="left", fontsize=12, color=INK)
+    fig.text(0.01, 0.965, sub, fontsize=8.5, color=INK2, ha="left")
+    fig.tight_layout(rect=(0, 0, 1, 0.955))
+    fig.savefig(out, dpi=150); plt.close(fig)
+
+
+def steady(df, ev, meta):
+    """Summary over the loaded part of the run (viewers on +5 s .. streamer end -3 s)."""
+    gp = df.get("streamer_goodput_mbps", df["streamer_mbps"])
+    on = gp > 0.2 * meta.get("streamer_mbps", 6)
+    start = (ev.get("viewers_on") or on.idxmax()) + 5
+    end = on[on].index.max() - 3
+    w = df.loc[start:end]
+    if len(w) < 3: w = df[on]
+    out = {"viewer_streams": meta.get("viewer_streams"),
+           "streamer_goodput_pct": 100 * w.get("streamer_goodput_mbps", w["streamer_mbps"]).mean()
+                                   / meta.get("streamer_mbps", 6),
+           "streamer_loss_pct": w["streamer_loss_pct"].mean() if "streamer_loss_pct" in w else np.nan,
+           "viewer_mbps": w["viewer_mbps"].mean(),
+           "chat_rtt_p50": w["chat_rtt_p50"].median() if "chat_rtt_p50" in w else np.nan,
+           "chat_rtt_p95": w["chat_rtt_p95"].median() if "chat_rtt_p95" in w else np.nan,
+           "chan_busy_pct": w["chan_busy_pct"].mean() if "chan_busy_pct" in w else np.nan}
+    return out
+
+
+def plot_sweep(tab, out):
+    tab = tab.sort_values("viewer_streams")
+    x = tab["viewer_streams"].values
+    knee = tab[(tab.streamer_goodput_pct < STREAMER_FRAC * 100) |
+               (tab.streamer_loss_pct > STREAMER_LOSS)]["viewer_streams"]
+    knee = knee.iloc[0] if len(knee) else None
+    panels = [("streamer_goodput_pct", "Streamer goodput (% of target)", C["streamer"]),
+              ("streamer_loss_pct", "Streamer packet loss (%)", C["streamer"]),
+              ("chat_rtt_p95", "Chat RTT, 95th percentile (ms)", C["chat"]),
+              ("viewer_mbps", "Viewer download, total (Mbps)", C["viewer"])]
+    if tab["chan_busy_pct"].notna().any():
+        panels.append(("chan_busy_pct", "Channel busy (%)", INK))
+    fig, axs = plt.subplots(1, len(panels), figsize=(3.2 * len(panels), 3.4))
+    for ax, (col, title, color) in zip(axs, panels):
+        style(ax, title)
+        ax.plot(x, tab[col], color=color, lw=2, marker="o", ms=6, mec="white", mew=1.5)
+        if knee is not None:
+            ax.axvline(knee, color=INK2, lw=1, ls=(0, (3, 3)))
+        if col == "streamer_goodput_pct":
+            ax.axhline(STREAMER_FRAC * 100, color=INK2, lw=0.8, ls=(0, (1, 2)))
+            ax.set_ylim(0, 110)
+        else:
+            ax.set_ylim(bottom=0)
+        ax.set_xlabel("viewer download streams", fontsize=8.5, color=INK2)
+        ax.set_xticks(x)
+    if knee is not None:
+        axs[0].annotate(f"drop-off at {knee} streams", (knee, 8), xytext=(4, 0),
+                        textcoords="offset points", fontsize=8, color=INK)
+    fig.suptitle("Load sweep: steady-state metrics per run", x=0.01, ha="left", fontsize=12, color=INK)
+    fig.tight_layout(rect=(0, 0, 1, 0.93))
+    fig.savefig(out, dpi=150); plt.close(fig)
+
+
+# ---------------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("runs", nargs="+")
+    ap.add_argument("--sweep", action="store_true", help="also build sweep.png across runs")
+    ap.add_argument("--out", default=".", help="where sweep.png / sweep.csv go")
+    a = ap.parse_args()
+    runs = sorted({r for p in a.runs for r in glob.glob(p)
+                   if os.path.exists(os.path.join(r, "meta.json"))})
+    summary = []
+    for run in runs:
+        df, meta = per_second(run)
+        ev = events(df, meta)
+        df.to_csv(os.path.join(run, "timeseries.csv"))
+        json.dump({k: (None if v is None else float(v)) for k, v in ev.items()},
+                  open(os.path.join(run, "events.json"), "w"), indent=1)
+        plot_timeline(df, meta, ev, os.path.join(run, "timeline.png"))
+        s = steady(df, ev, meta); s["run"] = os.path.basename(run.rstrip("/")); summary.append(s)
+        print(f"{run}: viewers_on={ev.get('viewers_on')}s streamer_drop={ev.get('streamer_drop')}s "
+              f"chat_drop={ev.get('chat_drop')}s -> {run}/timeline.png")
+    if a.sweep and len(summary) > 1:
+        tab = pd.DataFrame(summary)
+        tab.to_csv(os.path.join(a.out, "sweep.csv"), index=False)
+        plot_sweep(tab, os.path.join(a.out, "sweep.png"))
+        print(f"sweep -> {a.out}/sweep.png")
+
+
+if __name__ == "__main__":
+    main()
