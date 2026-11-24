@@ -1,0 +1,23 @@
+{
+  "run_id": "2026-11-24_16-36-57_sweep_amy/40M_run2",
+  "label": "sweep_amy",
+  "wall_time": "2026-11-24T16:41:26",
+  "protocol": "UDP",
+  "target_mbps": 1.05,
+  "packet_bytes": 1448,
+  "duration_s": 8.0,
+  "goodput_mbps": 1.05,
+  "goodput_p10_mbps": 1.03,
+  "goodput_median_mbps": 1.05,
+  "goodput_p90_mbps": 1.06,
+  "goodput_stdev_mbps": 0.01,
+  "throughput_mbps": 1.05,
+  "packets_sent": 725,
+  "packets_lost": 0,
+  "loss_pct": 0.0,
+  "loss_max_1s_pct": 0,
+  "out_of_order": 0,
+  "jitter_ms": 4.884,
+  "jitter_median_1s_ms": 4.816,
+  "jitter_max_1s_ms": 9.303
+}
