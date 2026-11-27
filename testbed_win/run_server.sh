@@ -6,6 +6,8 @@
 #   e.g. ./run_server.sh e2_v4_r1 auto 4 6 wlan0
 #        ./run_server.sh e1_empty "Ethernet 3" 0 6 wlan0 32
 #
+# Output goes to runs/<run_name>_<YYYY-MM-DD_HH-MM-SS>/ (a new folder every time).
+#
 # <usb_iface>      the Windows adapter NAME of the Pineapple's USB-Ethernet link
 #                  (ipconfig -> the adapter with 172.16.42.x, e.g. "Ethernet 3"),
 #                  or the word "auto" to find it automatically.
@@ -15,6 +17,10 @@
 #                  32 for e1_empty). If 0/omitted, press Ctrl-C to stop; dumpcap is then
 #                  force-killed (Windows can't send it a graceful stop), so the last
 #                  fraction of a second of packets may be missing.
+#                  'auto': keep recording until the streamer's test on 5201 finishes,
+#                  then 3 s more (recovery), max 180 s. Use this for streamer runs so a
+#                  late start can't cut the test short. dumpcap is force-killed at the
+#                  end, but only the quiet 3 s tail is at risk.
 #
 # Port plan (how analyze.py tells the traffic classes apart):
 #   5201         streamer upload
@@ -26,13 +32,20 @@ RUN=${1:?run name}
 IF=${2:?usb iface: Windows adapter name such as \"Ethernet 3\", or auto}
 NV=${3:?viewer streams}
 MBPS=${4:-6}; APIF=${5:-wlan0}; DURATION=${6:-0}
-
-DIR="$(cd "$(dirname "$0")" && pwd)"
-OUT="$DIR/runs/$RUN"; mkdir -p "$OUT"; rm -f "$OUT/.stop"
-# Native Windows programs need C:/... paths, not /c/...
-WDIR=$(cygpath -m "$DIR"); WOUT=$(cygpath -m "$OUT")
+AUTO_TAIL_S=3; AUTO_MAX_S=180     # used when duration_s = auto
+[ "$DURATION" = auto ] || [ "$DURATION" -ge 0 ] 2>/dev/null || { echo "ERROR: duration_s must be a number or 'auto'" >&2; exit 1; }
 
 die() { echo "ERROR: $*" >&2; exit 1; }
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+# Each run gets its own timestamped folder, so re-using a run name never
+# overwrites an earlier run: runs/<run_name>_<YYYY-MM-DD_HH-MM-SS>/
+FOLDER="${RUN}_$(date +%Y-%m-%d_%H-%M-%S)"
+OUT="$DIR/runs/$FOLDER"
+[ -e "$OUT" ] && die "$OUT already exists; refusing to overwrite it"
+mkdir -p "$OUT"
+# Native Windows programs need C:/... paths, not /c/...
+WDIR=$(cygpath -m "$DIR"); WOUT=$(cygpath -m "$OUT")
 
 # ---- find the tools --------------------------------------------------------
 PY=""
@@ -76,13 +89,15 @@ cleanup() {
   done
   rm -f "$OUT/.stop"
   echo "saved to $OUT"; ls -la "$OUT"
+  echo "analyze with:  python analyze.py runs/$FOLDER"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 # 1. packet capture: headers only (128 B snaplen) -> per-class throughput on one clock
 CAPARGS=()
-if [ "$DURATION" -gt 0 ]; then CAPARGS=(-a "duration:$DURATION"); fi
+if [ "$DURATION" = auto ]; then CAPARGS=(-a "duration:$AUTO_MAX_S")   # safety cap only
+elif [ "$DURATION" -gt 0 ]; then CAPARGS=(-a "duration:$DURATION"); fi
 "$DUMPCAP" -q -i "$IF" -s 128 -f "udp or tcp" -F pcap -w "$WOUT/server.pcap" "${CAPARGS[@]}" &
 CAP_PID=$!
 PIDS+=($CAP_PID)
@@ -91,7 +106,8 @@ kill -0 "$CAP_PID" 2>/dev/null || die "dumpcap exited immediately. Run 'dumpcap 
 
 # 2. streamer receiver: server-side JSON has per-second goodput, loss and jitter
 iperf3 -s -p 5201 -1 --json --logfile "$WOUT/streamer_iperf.json" &
-PIDS+=($!)
+STREAM_PID=$!
+PIDS+=($STREAM_PID)
 
 # 3. viewer senders, one port per viewer device (iperf3 serves one test per port)
 for i in $(seq 0 19); do
@@ -107,5 +123,19 @@ PIDS+=($!)
 "$PY" -u "$WDIR/ap_poll.py" --out "$WOUT" --iface "$APIF" --stop-file "$WOUT/.stop" &
 PIDS+=($!)
 
-echo "recording run '$RUN' -> $OUT   (Ctrl-C to stop${DURATION:+; auto-stop after ${DURATION}s if >0})"
-if [ "$DURATION" -gt 0 ]; then sleep "$DURATION"; else wait; fi
+if [ "$DURATION" = auto ]; then
+  # The 5201 server runs with -1, so it exits once the streamer's test is over.
+  # Keep recording until then (+ a short tail for recovery), capped at AUTO_MAX_S.
+  echo "recording run '$RUN' -> $OUT   (stops ${AUTO_TAIL_S}s after the streamer's test ends; max ${AUTO_MAX_S}s; Ctrl-C to stop early)"
+  T0=$SECONDS
+  while kill -0 "$STREAM_PID" 2>/dev/null && [ $((SECONDS - T0)) -lt "$AUTO_MAX_S" ]; do sleep 1; done
+  if kill -0 "$STREAM_PID" 2>/dev/null; then
+    echo "WARNING: streamer test still not finished after ${AUTO_MAX_S}s; stopping anyway"
+  else
+    echo "streamer test finished at $((SECONDS - T0))s; recording ${AUTO_TAIL_S}s more"
+    sleep "$AUTO_TAIL_S"
+  fi
+else
+  echo "recording run '$RUN' -> $OUT   (Ctrl-C to stop${DURATION:+; auto-stop after ${DURATION}s if >0})"
+  if [ "$DURATION" -gt 0 ]; then sleep "$DURATION"; else wait; fi
+fi

@@ -142,7 +142,8 @@ def per_second(run):
 
     sv = os.path.join(run, "ap_survey.csv")
     if os.path.exists(sv):
-        a = pd.read_csv(sv).dropna()
+        # only require the columns used here: rx_ms is always blank on the Pineapple's driver
+        a = pd.read_csv(sv).dropna(subset=["t", "active_ms", "busy_ms"])
         if len(a) > 1:
             d = a.diff().iloc[1:]
             busy = (d["busy_ms"] / d["active_ms"].replace(0, np.nan) * 100).clip(0, 100)
