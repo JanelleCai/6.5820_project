@@ -1,5 +1,8 @@
 # e2 load sweep results (2026-11-27)
 
+The findings are in **[RESULTS.md](RESULTS.md)**. This file covers the setup and where the
+data came from.
+
 **Setup.** One streamer laptop (`agent.py streamer`, 6 Mbps UDP upload) and one viewer laptop
 (`agent.py viewer --k 0`, all viewer streams at 5 Mbps UDP each). The Windows server laptop was
 wired to the Pineapple. Channel 11, 2.4 GHz.
@@ -23,6 +26,8 @@ The runs come from three driver sessions, merged here:
 - `e2_v<N>_r<k>_<time>/`: one run, holding the raw recordings plus `timeline.png`,
   `timeseries.csv` and `events.json`.
 - `sweep_r1/`, `sweep_r2/`, `sweep_r3/`: one sweep per repeat.
+- `powersave_check/`: levels 8, 12 and 20 re-run once at 22:11 with WiFi power saving off on
+  both laptops, to check it wasn't a confound. It wasn't; see RESULTS.md.
 - `sweep_all/`: all 24 runs. The faint points are single runs; the line joins the
   median of each level.
 
