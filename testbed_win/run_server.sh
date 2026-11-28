@@ -40,7 +40,8 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 DIR="$(cd "$(dirname "$0")" && pwd)"
 # Each run gets its own timestamped folder, so re-using a run name never
 # overwrites an earlier run: runs/<run_name>_<YYYY-MM-DD_HH-MM-SS>/
-FOLDER="${RUN}_$(date +%Y-%m-%d_%H-%M-%S)"
+# (RUNS_SUBDIR, if set, groups runs: runs/<RUNS_SUBDIR>/<run_name>_<time>/; run_e2.py sets it)
+FOLDER="${RUNS_SUBDIR:+$RUNS_SUBDIR/}${RUN}_$(date +%Y-%m-%d_%H-%M-%S)"
 OUT="$DIR/runs/$FOLDER"
 [ -e "$OUT" ] && die "$OUT already exists; refusing to overwrite it"
 mkdir -p "$OUT"
@@ -71,6 +72,9 @@ if [ "$IF" = "auto" ]; then
   [ -n "$IF" ] || die "no adapter with a 172.16.42.x address; is the Pineapple plugged in? (check ipconfig)"
   echo "using interface: $IF"
 fi
+
+# keep the roles this run was recorded with (analyze.py prefers the run's own copy)
+[ -f "$DIR/roles.csv" ] && cp "$DIR/roles.csv" "$OUT/roles.csv"
 
 printf '{"run":"%s","viewer_streams":%s,"streamer_mbps":%s,"start":%s}\n' \
   "$RUN" "$NV" "$MBPS" "$(date +%s)" > "$OUT/meta.json"

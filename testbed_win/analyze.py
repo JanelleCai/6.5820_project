@@ -7,7 +7,8 @@
 
 Traffic classes are separated by port (see run_server.sh):
   streamer upload  = packets TO   port 5201          (client -> server)
-  viewer download  = packets FROM ports 5210-5229    (server -> viewer)
+  viewer download  = packets FROM ports 5210-5229    (server -> viewer, iperf3 -R)
+                     or packets from the server TO ports 5210-5229 (server -> phone running iperf3 -s)
   chat             = UDP port 9999, RTT from chat.csv
 All times come from the server laptop's clock, so no cross-device sync is needed.
 
@@ -23,6 +24,7 @@ import matplotlib.pyplot as plt
 
 STREAMER_PORT = 5201
 VIEWER_PORTS = range(5210, 5230)
+SERVER_IP = "172.16.42.42"     # the laptop; phone viewers receive FROM it on their own 5210+k
 CHAT_PORT = 9999
 
 # Colour follows the traffic class everywhere (validated categorical slots 1-3)
@@ -70,6 +72,8 @@ def read_pcap(path):
                 rows.append((ts, "streamer", socket.inet_ntoa(ip.src), n))
             elif sp in VIEWER_PORTS:
                 rows.append((ts, "viewer", f"{socket.inet_ntoa(ip.dst)}:{sp}", n))
+            elif dp in VIEWER_PORTS and socket.inet_ntoa(ip.src) == SERVER_IP:
+                rows.append((ts, "viewer", f"{socket.inet_ntoa(ip.dst)}:{dp}", n))
             elif CHAT_PORT in (sp, dp):
                 rows.append((ts, "chat", "", n))
     return pd.DataFrame(rows, columns=["t", "cls", "key", "bytes"])
