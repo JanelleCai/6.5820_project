@@ -41,6 +41,9 @@ import argparse, csv, json, os, shutil, socket, subprocess, sys, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 GIT_BASH = r"C:\Program Files\Git\bin\bash.exe"
 CTRL_PORT = 9990
+# analyze.py needs dpkt/pandas/matplotlib from the project venv; use it even if it isn't activated
+VENV_PY = os.path.join(HERE, "..", ".venv", "Scripts", "python.exe")
+PY = os.path.abspath(VENV_PY) if os.path.exists(VENV_PY) else sys.executable
 
 
 def log(msg):
@@ -204,7 +207,7 @@ def do_run(a, hub, session, run_name, n_streams):
         row["notes"].append(pre)
 
     env = os.environ.copy()
-    env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + env.get("PATH", "")   # venv python
+    env["PATH"] = os.path.dirname(PY) + os.pathsep + env.get("PATH", "")   # venv python
     env["RUNS_SUBDIR"] = session
     srv = subprocess.Popen([GIT_BASH, "./run_server.sh", run_name, a.usb_if, str(n_streams),
                             str(a.streamer_mbps), a.ap_if, "auto"],
@@ -238,32 +241,41 @@ def do_run(a, hub, session, run_name, n_streams):
     log(f"t=0   streamer started ({a.streamer_mbps} Mbps UDP, {a.duration} s)")
     vids = {}                                       # command id -> viewer k
     if shares:
-        time.sleep(max(0.0, t0 + a.viewer_start - time.monotonic()))
         # Agent viewers (k < a.viewers): one iperf3 -R per stream, each on its own laptop
         # port (5210, 5211, ...), because the laptop's Windows iperf3 hangs on UDP -R with -P > 1.
         # Phone viewers (k >= a.viewers): the laptop sends to the phone's iperf3 server on
         # port 5210+k: one UDP flow at streams x rate (UDP -P > 1 hangs here too), or TCP -P.
+        launches = []                               # (vid, k, start function taking -t seconds)
         port = 5210
         for k, p in shares.items():
             if k < a.viewers:
                 mode = [] if a.tcp else ["-u", "-b", f"{a.viewer_mbps}M"]
                 for _ in range(p):
                     vid = f"{run_name}/viewer{k}/{port}"
-                    hub.send(f"viewer{k}", {"cmd": "run", "id": vid,
-                                            "args": ["-c", a.server_ip, "-p", str(port), "-R", *mode,
-                                                     "-t", str(a.viewer_duration)]})
-                    vids[vid] = k
+                    launches.append((vid, k, lambda dur, vid=vid, k=k, port=port, mode=mode: hub.send(
+                        f"viewer{k}", {"cmd": "run", "id": vid,
+                                       "args": ["-c", a.server_ip, "-p", str(port), "-R", *mode,
+                                                "-t", str(dur)]})))
                     port += 1
             else:
-                pport = 5210 + k
+                pport, ip = 5210 + k, a.phones[k - a.viewers]
                 mode = ["-P", str(p)] if a.tcp else ["-u", "-b", f"{p * a.viewer_mbps}M"]
-                vid = f"{run_name}/viewer{k}/{a.phones[k - a.viewers]}:{pport}"
-                threading.Thread(target=local_iperf, daemon=True,
-                                 args=(a, hub, vid, ["-c", a.phones[k - a.viewers], "-p", str(pport),
-                                                     *mode, "-t", str(a.viewer_duration)])).start()
-                vids[vid] = k
+                vid = f"{run_name}/viewer{k}/{ip}:{pport}"
+                launches.append((vid, k, lambda dur, vid=vid, ip=ip, pport=pport, mode=mode: threading.Thread(
+                    target=local_iperf, daemon=True,
+                    args=(a, hub, vid, ["-c", ip, "-p", str(pport), *mode, "-t", str(dur)])).start()))
+        # --ramp S: launches start evenly spread over S seconds (whole seconds), and each is
+        # shortened so they all still end at viewer_start + viewer_duration (e3 "ramp")
+        n = len(launches)
+        offs = [round(i * a.ramp / (n - 1)) if n > 1 else 0 for i in range(n)]
+        for (vid, k, start), off in zip(launches, offs):
+            time.sleep(max(0.0, t0 + a.viewer_start + off - time.monotonic()))
+            start(max(1, a.viewer_duration - off))
+            vids[vid] = k
         log(f"t={a.viewer_start}  viewers started: {row['streams_per_viewer']}"
-            f" ({'greedy TCP' if a.tcp else f'{a.viewer_mbps} Mbps UDP'} per stream)")
+            f" ({'greedy TCP' if a.tcp else f'{a.viewer_mbps} Mbps UDP'} per stream)"
+            + (f", ramped over t={a.viewer_start}..{a.viewer_start + offs[-1]} s" if a.ramp else ""))
+        row["start_offsets_s"] = " ".join(map(str, offs)) if a.ramp else ""
 
     try:
         srv.wait(timeout=a.duration + 240)
@@ -303,7 +315,7 @@ def do_run(a, hub, session, run_name, n_streams):
 
 def analyze(args):
     """Run analyze.py; return '' on success or its last error line."""
-    p = subprocess.run([sys.executable, "analyze.py", *args], cwd=HERE, capture_output=True,
+    p = subprocess.run([PY, "analyze.py", *args], cwd=HERE, capture_output=True,
                        text=True, encoding="utf-8", errors="replace")
     if p.returncode == 0:
         return ""
@@ -331,19 +343,33 @@ def main():
     ap.add_argument("--viewer-start", type=int, default=20, help="viewers start at this t (s)")
     ap.add_argument("--viewer-duration", type=int, default=35, help="viewer test length (s)")
     ap.add_argument("--pause", type=int, default=10, help="seconds between runs")
+    ap.add_argument("--ramp", type=int, default=0,
+                    help="e3 ramp: spread the viewer starts evenly over this many seconds "
+                         "(0 = all at viewer-start, i.e. burst); all still end together")
+    ap.add_argument("--exp", default=None,
+                    help="experiment name used for the session folder and run names "
+                         "(default e2, or e2t with --tcp); e.g. e3_burst, e3_ramp")
     a = ap.parse_args()
+    if os.name == "nt":
+        # keep Windows from idle-sleeping mid-session (unattended runs); ends when we exit
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
     a.phones = [ip.strip() for ip in a.phones.split(",") if ip.strip()]
     if not a.viewers and not a.phones:
         sys.exit("give --viewers N (agent.py viewers) and/or --phones IP,IP (iperf3-app viewers)")
     if a.phones and not a.iperf3:
         sys.exit("iperf3 not on PATH; pass --iperf3 C:/path/to/iperf3.exe")
+    if subprocess.run([PY, "-c", "import dpkt, pandas, matplotlib"], capture_output=True).returncode:
+        sys.exit(f"{PY} can't import dpkt/pandas/matplotlib (needed by analyze.py); "
+                 r"create the venv: python -m venv .venv, then .venv\Scripts\pip install -r requirements.txt")
     if not os.path.exists(GIT_BASH):
         sys.exit(f"Git Bash not found at {GIT_BASH}")
     levels = [int(x) for x in a.levels.split(",")]
     if max(levels) > 20:
         sys.exit("at most 20 viewer streams (one port each, 5210-5229)")
 
-    exp = "e2t" if a.tcp else "e2"
+    exp = a.exp or ("e2t" if a.tcp else "e2")
     session = f"{exp}_{time.strftime('%Y-%m-%d_%H-%M-%S')}"
     sdir = os.path.join(HERE, "runs", session)
     os.makedirs(sdir)
@@ -355,7 +381,8 @@ def main():
     if a.phones:
         check_phones(a)
     hub = Hub(CTRL_PORT)
-    fields = ["run", "folder", "viewer_streams", "streams_per_viewer", "streamer_rc", "viewer_rcs", "notes"]
+    fields = ["run", "folder", "viewer_streams", "streams_per_viewer", "start_offsets_s",
+              "streamer_rc", "viewer_rcs", "notes"]
     runlog = open(os.path.join(sdir, "runlog.csv"), "w", newline="")
     w = csv.DictWriter(runlog, fieldnames=fields, extrasaction="ignore")
     w.writeheader()

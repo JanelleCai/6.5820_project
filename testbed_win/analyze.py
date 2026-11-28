@@ -9,7 +9,10 @@ Traffic classes are separated by port (see run_server.sh):
   streamer upload  = packets TO   port 5201          (client -> server)
   viewer download  = packets FROM ports 5210-5229    (server -> viewer, iperf3 -R)
                      or packets from the server TO ports 5210-5229 (server -> phone running iperf3 -s)
-  chat             = UDP port 9999, RTT from chat.csv
+  chat             = UDP port 9999, RTT from chat.csv. The headline chat metrics use the
+                     streamer's own probes (client "streamer"); viewer devices' probes are
+                     reported separately (chat_viewers_*), since an idle viewer's WiFi power
+                     saving adds 100s of ms that say nothing about the network.
 All times come from the server laptop's clock, so no cross-device sync is needed.
 
 Requires: pip install dpkt pandas matplotlib
@@ -36,6 +39,7 @@ STREAMER_FRAC = 0.90    # streamer goodput below 90% of its target rate ...
 STREAMER_LOSS = 2.0     # ... or loss above 2% ...
 SUSTAIN = 3             # ... for 3 consecutive seconds
 CHAT_FACTOR = 2.0       # chat p50 RTT above 2x its pre-viewer baseline (and +20 ms)
+STALL_FRAC = 0.5        # a "stall second": streamer goodput below 50% of its target rate
 
 
 # ---------------------------------------------------------------- loading
@@ -139,10 +143,17 @@ def per_second(run):
         ch = ch.dropna(subset=["t_send"])
         if len(ch):
             ch["s"] = np.floor(ch["t_send"] - t0).astype(int)
-            g = ch.groupby("s")["rtt_ms"]
-            df["chat_rtt_p50"] = g.median().reindex(df.index)
-            df["chat_rtt_p95"] = g.quantile(0.95).reindex(df.index)
-            df["chat_loss_pct"] = (ch["rtt_ms"].isna().groupby(ch["s"]).mean() * 100).reindex(df.index)
+            ch["is_streamer"] = ch["client"] == "streamer"
+            if not ch["is_streamer"].any():     # no streamer client (e.g. e1_empty): use all probes
+                ch["is_streamer"] = True
+            for pre, c in (("chat", ch[ch["is_streamer"]]), ("chat_viewers", ch[~ch["is_streamer"]])):
+                if not len(c):
+                    continue
+                g = c.groupby("s")["rtt_ms"]
+                df[f"{pre}_rtt_p50"] = g.median().reindex(df.index)
+                df[f"{pre}_rtt_p95"] = g.quantile(0.95).reindex(df.index)
+                df[f"{pre}_loss_pct"] = (c["rtt_ms"].isna().groupby(c["s"]).mean() * 100).reindex(df.index)
+            meta["_chat"] = ch                  # raw probes, for window percentiles in steady()
 
     sv = os.path.join(run, "ap_survey.csv")
     if os.path.exists(sv):
@@ -246,7 +257,10 @@ def plot_timeline(df, meta, ev, out):
     ax.axhline(STREAMER_LOSS, color=INK2, lw=0.8, ls=(0, (1, 2)))
     ax.set_ylim(bottom=0)
 
-    ax = axs[2]; style(ax, "Chat message round-trip time (ms, log scale)")
+    ax = axs[2]; style(ax, "Chat message round-trip time, streamer's probes (ms, log scale)")
+    if "chat_viewers_rtt_p50" in df:
+        ax.plot(x, df["chat_viewers_rtt_p50"], color=INK2, lw=1, alpha=0.6,
+                label="viewer devices' median")
     if "chat_rtt_p50" in df:
         ax.plot(x, df["chat_rtt_p50"], color=C["chat"], lw=2, label="median")
         ax.plot(x, df["chat_rtt_p95"], color=C["chat"], lw=1, ls=(0, (4, 2)), label="95th pct")
@@ -255,7 +269,7 @@ def plot_timeline(df, meta, ev, out):
             ax.plot(lost, [df["chat_rtt_p95"].max() * 1.3] * len(lost), "x", ms=5,
                     color=INK, label="probes lost")
         ax.set_yscale("log")
-        ax.legend(loc="upper left", fontsize=8, frameon=False, ncol=3)
+        ax.legend(loc="upper left", fontsize=8, frameon=False, ncol=4)
 
     if n == 4:
         ax = axs[3]; style(ax, "Channel airtime (% of each second)")
@@ -290,53 +304,85 @@ def plot_timeline(df, meta, ev, out):
 
 def steady(df, ev, meta):
     """Summary over the loaded part of the run (viewers on +5 s .. streamer end -3 s)."""
+    target = meta.get("streamer_mbps", 6)
     gp = df.get("streamer_goodput_mbps", df["streamer_mbps"])
-    on = gp > 0.2 * meta.get("streamer_mbps", 6)
+    on = gp > 0.2 * target
     start = (ev.get("viewers_on") or on.idxmax()) + 5
     end = on[on].index.max() - 3
     w = df.loc[start:end]
     if len(w) < 3: w = df[on]
+    wgp = w.get("streamer_goodput_mbps", w["streamer_mbps"])
+    has_loss = "streamer_loss_pct" in w
     out = {"viewer_streams": meta.get("viewer_streams"),
-           "streamer_goodput_pct": 100 * w.get("streamer_goodput_mbps", w["streamer_mbps"]).mean()
-                                   / meta.get("streamer_mbps", 6),
-           "streamer_loss_pct": w["streamer_loss_pct"].mean() if "streamer_loss_pct" in w else np.nan,
+           "streamer_goodput_pct": 100 * wgp.mean() / target,
+           "streamer_loss_pct": w["streamer_loss_pct"].mean() if has_loss else np.nan,
+           "streamer_loss_max_1s": w["streamer_loss_pct"].max() if has_loss else np.nan,
+           "streamer_stall_s": int((wgp < STALL_FRAC * target).sum()),
            "viewer_mbps": w["viewer_mbps"].mean(),
-           "chat_rtt_p50": w["chat_rtt_p50"].median() if "chat_rtt_p50" in w else np.nan,
-           "chat_rtt_p95": w["chat_rtt_p95"].median() if "chat_rtt_p95" in w else np.nan,
            "chan_busy_pct": w["chan_busy_pct"].mean() if "chan_busy_pct" in w else np.nan}
+    # chat percentiles over the raw probes in the window: a per-second p95 of ~5 probes is
+    # really a max, so a median of those would misstate the tail
+    ch = meta.get("_chat")
+    if ch is not None and len(w):
+        cw = ch[(ch["s"] >= w.index.min()) & (ch["s"] <= w.index.max())]
+        for pre, c in (("chat", cw[cw["is_streamer"]]), ("chat_viewers", cw[~cw["is_streamer"]])):
+            r = c["rtt_ms"]
+            out[f"{pre}_rtt_p50"] = r.median() if r.notna().any() else np.nan
+            out[f"{pre}_rtt_p95"] = r.quantile(0.95) if r.notna().any() else np.nan
+            out[f"{pre}_loss_pct"] = r.isna().mean() * 100 if len(r) else np.nan
     return out
 
 
 def plot_sweep(tab, out):
+    """One faint point per run; the line joins the per-level medians (repeats share a level)."""
     tab = tab.sort_values("viewer_streams")
-    x = tab["viewer_streams"].values
-    knee = tab[(tab.streamer_goodput_pct < STREAMER_FRAC * 100) |
-               (tab.streamer_loss_pct > STREAMER_LOSS)]["viewer_streams"]
-    knee = knee.iloc[0] if len(knee) else None
+    med = tab.groupby("viewer_streams").median(numeric_only=True)
+    lv = med.index.values
+    knee = med[(med.streamer_goodput_pct < STREAMER_FRAC * 100) |
+               (med.streamer_loss_pct > STREAMER_LOSS)].index
+    knee = knee[0] if len(knee) else None
     panels = [("streamer_goodput_pct", "Streamer goodput (% of target)", C["streamer"]),
               ("streamer_loss_pct", "Streamer packet loss (%)", C["streamer"]),
-              ("chat_rtt_p95", "Chat RTT, 95th percentile (ms)", C["chat"]),
+              ("streamer_stall_s", f"Streamer stall seconds (< {STALL_FRAC:.0%} of target)", C["streamer"]),
+              ("chat_rtt_p50", "Streamer chat RTT (ms): median, 95th pct (dashed)", C["chat"]),
               ("viewer_mbps", "Viewer download, total (Mbps)", C["viewer"])]
     if tab["chan_busy_pct"].notna().any():
         panels.append(("chan_busy_pct", "Channel busy (%)", INK))
-    fig, axs = plt.subplots(1, len(panels), figsize=(3.2 * len(panels), 3.4))
+    ncol = 3
+    nrow = -(-len(panels) // ncol)
+    fig, axs = plt.subplots(nrow, ncol, figsize=(4.4 * ncol, 3.3 * nrow), squeeze=False)
+    axs = axs.ravel()
     for ax, (col, title, color) in zip(axs, panels):
         style(ax, title)
-        ax.plot(x, tab[col], color=color, lw=2, marker="o", ms=6, mec="white", mew=1.5)
-        if knee is not None:
-            ax.axvline(knee, color=INK2, lw=1, ls=(0, (3, 3)))
-        if col == "streamer_goodput_pct":
+        if col not in tab:
+            continue
+        ax.plot(tab["viewer_streams"], tab[col], "o", ms=4, color=color, alpha=0.4, mew=0)
+        ax.plot(lv, med[col], color=color, lw=2, marker="o", ms=6, mec="white", mew=1.5)
+        if col == "chat_rtt_p50" and "chat_rtt_p95" in tab:
+            ax.plot(tab["viewer_streams"], tab["chat_rtt_p95"], "^", ms=4, color=color, alpha=0.3, mew=0)
+            ax.plot(lv, med["chat_rtt_p95"], color=color, lw=1.2, ls=(0, (4, 2)),
+                    marker="^", ms=5, mec="white", mew=1)
+            ax.set_yscale("log")
+        elif col == "streamer_goodput_pct":
             ax.axhline(STREAMER_FRAC * 100, color=INK2, lw=0.8, ls=(0, (1, 2)))
             ax.set_ylim(0, 110)
+        elif col == "streamer_loss_pct":
+            ax.axhline(STREAMER_LOSS, color=INK2, lw=0.8, ls=(0, (1, 2)))
+            ax.set_ylim(bottom=0)
         else:
             ax.set_ylim(bottom=0)
+        if knee is not None:
+            ax.axvline(knee, color=INK2, lw=1, ls=(0, (3, 3)))
         ax.set_xlabel("viewer download streams", fontsize=8.5, color=INK2)
-        ax.set_xticks(x)
+        ax.set_xticks(lv)
+    for ax in axs[len(panels):]:
+        ax.set_visible(False)
     if knee is not None:
         axs[0].annotate(f"drop-off at {knee} streams", (knee, 8), xytext=(4, 0),
                         textcoords="offset points", fontsize=8, color=INK)
-    fig.suptitle("Load sweep: steady-state metrics per run", x=0.01, ha="left", fontsize=12, color=INK)
-    fig.tight_layout(rect=(0, 0, 1, 0.93))
+    fig.suptitle(f"Load sweep: steady-state metrics ({len(tab)} runs; faint = one run, "
+                 "line = median per level)", x=0.01, ha="left", fontsize=12, color=INK)
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
     fig.savefig(out, dpi=150); plt.close(fig)
 
 
