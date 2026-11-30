@@ -19,9 +19,14 @@ Traffic classes are separated by port (see run_server.sh):
                      saving adds 100s of ms that say nothing about the network.
 All times come from the server laptop's clock, so no cross-device sync is needed.
 
+Packets: server.pcap is boiled down to server_pkts.csv.gz (t, cls, key, bytes: everything
+used here, timestamps exact) the first time it's read. That file is what gets committed;
+pcaps are gitignored, and the analysis runs from server_pkts.csv.gz when the pcap is gone.
+
 Requires: pip install dpkt pandas matplotlib
 """
 import argparse, glob, json, os, re, socket, sys
+from decimal import Decimal
 import dpkt
 import numpy as np
 import pandas as pd
@@ -85,6 +90,24 @@ def read_pcap(path):
             elif CHAT_PORT in (sp, dp):
                 rows.append((ts, "chat", "", n))
     return pd.DataFrame(rows, columns=["t", "cls", "key", "bytes"])
+
+
+PKTS = "server_pkts.csv.gz"
+
+def read_packets(run):
+    """server.pcap if present (refreshing server_pkts.csv.gz from it), else server_pkts.csv.gz."""
+    pcap, pkts = os.path.join(run, "server.pcap"), os.path.join(run, PKTS)
+    if os.path.exists(pcap):
+        pk = read_pcap(pcap)
+        pk.to_csv(pkts, index=False)                 # Decimal t is written exactly
+        return pk
+    return read_pkts_csv(pkts)
+
+def read_pkts_csv(path):
+    pk = pd.read_csv(path, dtype={"t": str, "cls": str, "key": str, "bytes": "int64"},
+                     keep_default_na=False)
+    pk["t"] = pk["t"].map(Decimal).astype(object)
+    return pk
 
 
 def read_streamer_json(path):
@@ -157,7 +180,7 @@ def load_roles(run):
 def per_second(run):
     """Build the 1-second table for one run."""
     meta = json.load(open(os.path.join(run, "meta.json")))
-    pk = read_pcap(os.path.join(run, "server.pcap"))
+    pk = read_packets(run)
     t0 = np.floor(pk["t"].min()) if len(pk) else meta["start"]
     pk["s"] = np.floor(pk["t"] - t0).astype(int)
     thr = (pk.pivot_table(index="s", columns="cls", values="bytes", aggfunc="sum", fill_value=0)
