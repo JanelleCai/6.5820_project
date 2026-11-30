@@ -69,9 +69,15 @@ The **streamer-degradation rule** (under 90% goodput or over 2% loss, for 3 s) f
   broke the rule, and all of them had multi-hundred-ms chat tails. This matches the
   prediction: with TCP, the viewer's ACKs and the AP's downloads both compete with the
   streamer for airtime. With UDP viewers, the AP was the only device sending downloads.
-- **TCP also delivers much less in total:** ~31 Mbps of downloads, against up to 94 Mbps
-  for UDP at 20 streams. Much of the medium's time goes to ACKs and contention between the
-  two directions.
+- **TCP and UDP deliver the same total:** ~31–33 Mbps. *Corrected 2026-11-29:* this
+  bullet first compared TCP's ~31 Mbps with "up to 94 Mbps for UDP". That UDP figure was what
+  the server sent, not what the AP delivered. Measured at the AP, UDP also tops out at
+  ~33 Mbps from 8 streams on (see e2's RESULTS.md, "Offered vs delivered"). For TCP the two
+  agree, since TCP can't send faster than the link delivers. The difference between the
+  two cases is **how the ceiling is reached**:
+  - one TCP flow reaches it on its own and keeps the AP's queue full;
+  - UDP reaches it only once the offered load passes ~33 Mbps (8 streams). Below that,
+    the queue drains between packets.
 - **The damage doesn't grow with more streams:** 1 stream and 20 look alike. What matters
   is that a backlogged TCP viewer exists, not how many flows it has.
 

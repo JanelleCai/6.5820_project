@@ -30,7 +30,11 @@ arriving gradually?
 Times are measured from the first viewer start (t ≈ 23 s in each run's capture):
 
 - **First 20 s:** the burst is at full load, while the ramp is still building up.
-- **Last 15 s:** both conditions are running all 8 streams (~41 Mbps, ~92% channel busy).
+- **Last 15 s:** both conditions are running all 8 streams, ~92% channel busy. The server
+  offers ~41 Mbps, but the AP delivers ~34 Mbps in both conditions. That's the radio's ceiling
+  (see e2's "Offered vs delivered"), so "full load" here means the AP's queue is saturated
+  and dropping, not 41 Mbps on the air. *Corrected 2026-11-29:* this line first gave ~41 Mbps
+  as the load.
 
 | Run | Stall s, first 20 s | Stall s, last 15 s | Loss, first 20 s | Loss, last 15 s | Chat p50, first 20 s | Chat p50, last 15 s | Streamer drop flagged |
 |---|---|---|---|---|---|---|---|
@@ -53,7 +57,8 @@ measured with the streamer's own probes.
 ## Findings
 
 - **During arrival, the ramp is far gentler, but mostly because its load is lower.** It
-  averages ~19 Mbps of viewer traffic over the first 20 s, against ~40 Mbps for the burst.
+  averages ~19 Mbps of viewer traffic over the first 20 s, against ~33 Mbps delivered for the
+  burst (~40 Mbps offered).
   In the figure, the ramp's chat RTT rises step by step with each added stream (10 → 60 ms),
   while the burst's jumps to ~50 ms at once. This is expected by construction, so it isn't
   evidence that a burst does extra damage.

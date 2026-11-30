@@ -19,25 +19,32 @@ laptop (6 Mbps UDP upload), one viewer laptop (N × 5 Mbps UDP downloads), the P
   7 stall seconds in one 6-stream run and 2 in one 8-stream run. A third, at 12 streams,
   stalled for 2–3 s right as the viewers started (outside the analysis window). Averages
   hide these.
-- **The download capacity was ~3× what we estimated.** The AP delivered almost everything
-  offered: 94–97 of 100 Mbps at 20 streams. The earlier ~20 Mbps estimate came from a TCP
-  test and badly undersold UDP.
+- **The AP can deliver about 33 Mbps to the viewer, however much is offered.** Up to 6
+  streams (30 Mbps) it delivers everything. From 8 streams on, delivery stays at 30–34 Mbps
+  and the rest is dropped at the AP: 17% of packets at 8 streams, ~48% at 12 and ~67% at 20
+  (the viewer's own iperf3 reports). That is the same ceiling greedy TCP hits in e2t.
+  *Corrected 2026-11-29:* this file first said the AP delivered 94–97 of 100 Mbps at
+  20 streams. That figure came from `server.pcap`, the wired side before the WiFi hop,
+  so it measured what the server sent, not what arrived. See "Offered vs delivered" below.
 
 ## Results by level
 
 These are medians of the 3 repeats, measured over the steady window: 5 s after the viewers
 start until 3 s before the streamer ends. Values separated by `/` are r1 / r2 / r3.
 
-| Streams | Viewers received | Channel busy | Streamer goodput | Streamer loss | Worst 1 s loss | Stall seconds | Streamer chat p50 | Streamer chat p95 |
-|---|---|---|---|---|---|---|---|---|
-| 0 | – | 21% | 100% | 0% | 0% | 0/0/0 | 3 ms | 6 ms |
-| 1 | 5 Mbps | 32% | 100% | 0.00% | 0% | 0/0/0 | 4 ms | 8 ms |
-| 2 | 10 Mbps | 41% | 100% | 0.01% | 0% | 0/0/0 | 7 ms | 10 ms |
-| 4 | 19 Mbps | 60% | 99.9% | 0.11% | 0/1/3% | 0/0/0 | 10 ms | 72 ms |
-| 6 | 29 Mbps | 80% | 99.5% | 0.20/0.54/**3.95**% | 3/5/**23**% | 0/0/**7** | 16 ms (32 in r3) | 115 ms |
-| 8 | 39 Mbps | 90% | 99.7% | 0.49% | 4/8/12% | 0/0/2 | **50 ms** | 167 ms |
-| 12 | 59 Mbps | 90% | 99.5% | 0.61% | 6/2/7% | 0/0/0 | 51 ms | 147 ms |
-| 20 | 94 Mbps | 91% | 99.6% | 0.78% | 6/7/7% | 0/1/0 | **~200 ms** | ~440 ms |
+| Streams | Sent by server | Delivered by AP | Channel busy | Streamer goodput | Streamer loss | Worst 1 s loss | Stall seconds | Streamer chat p50 | Streamer chat p95 |
+|---|---|---|---|---|---|---|---|---|---|
+| 0 | – | – | 21% | 100% | 0% | 0% | 0/0/0 | 3 ms | 6 ms |
+| 1 | 5 Mbps | 5 Mbps | 32% | 100% | 0.00% | 0% | 0/0/0 | 4 ms | 8 ms |
+| 2 | 10 Mbps | 10 Mbps | 41% | 100% | 0.01% | 0% | 0/0/0 | 7 ms | 10 ms |
+| 4 | 19 Mbps | 20 Mbps | 60% | 99.9% | 0.11% | 0/1/3% | 0/0/0 | 10 ms | 72 ms |
+| 6 | 29 Mbps | 30 Mbps | 80% | 99.5% | 0.20/0.54/**3.95**% | 3/5/**23**% | 0/0/**7** | 16 ms (32 in r3) | 115 ms |
+| 8 | 39 Mbps | **34 Mbps** | 90% | 99.7% | 0.49% | 4/8/12% | 0/0/2 | **50 ms** | 167 ms |
+| 12 | 59 Mbps | **31 Mbps** | 90% | 99.5% | 0.61% | 6/2/7% | 0/0/0 | 51 ms | 147 ms |
+| 20 | 94 Mbps | **32 Mbps** | 91% | 99.6% | 0.78% | 6/7/7% | 0/1/0 | **~200 ms** | ~440 ms |
+
+"Sent by server" is `viewer_mbps` (from `server.pcap`, the wired side). "Delivered by AP" is
+`viewer_ap_mbps` (the AP's own count of bytes sent to the viewer, from `ap_sta.csv`).
 
 Definitions:
 - **Stall second:** a second in which the streamer delivered under 50% of its 6 Mbps target.
@@ -80,6 +87,11 @@ a channel that was already ≥80% busy.
 - **Delay is the cost instead.** Chat probes to the streamer wait in the AP's queue behind
   the download traffic. Once the channel is past ~85% busy, queueing delay grows quickly:
   ~50 ms at 8 streams and ~200 ms at 20.
+- **The chat jump at 8 streams is where the offered load passes the radio's capacity.** At
+  8 streams the server offers ~40 Mbps against a ~33 Mbps ceiling, so the AP's queue toward
+  the viewer stays full and every chat probe waits behind it. Offering more (12, 20 streams)
+  delivers no more data. It only keeps the queue fuller and drops more, which is why chat
+  delay keeps rising while delivered throughput stays flat.
 - **For an interactive stream, the limit is latency, not bandwidth.** The audience can grow
   to about 8 UDP streams (~40 Mbps) before chat lag becomes noticeable, while the stream
   itself survives to at least 20.
@@ -102,15 +114,48 @@ a channel that was already ≥80% busy.
 WiFi power saving was on during e2. So at 22:11, levels 8, 12 and 20 were re-run once with
 power saving **off** on both laptops:
 
-| Streams | Streamer chat p50: e2 / off | Viewers received: e2 / off | Stall seconds: e2 (r1/r2/r3) / off |
+| Streams | Streamer chat p50: e2 / off | Delivered by AP: e2 / off | Stall seconds: e2 (r1/r2/r3) / off |
 |---|---|---|---|
-| 8 | ~50 / 63 ms | 39 / 39.5 Mbps | 0/0/2 / 6 |
-| 12 | ~51 / 49 ms | 59 / 57.5 Mbps | 0/0/0 / 2 |
-| 20 | ~200 / 198 ms | 94 / 93 Mbps | 0/1/0 / 1 |
+| 8 | ~50 / 63 ms | 33.5 / 33.3 Mbps | 0/0/2 / 6 |
+| 12 | ~51 / 49 ms | 30.6 / 32.6 Mbps | 0/0/0 / 2 |
+| 20 | ~200 / 198 ms | 32.2 / 32.7 Mbps | 0/1/0 / 1 |
 
 Chat and throughput match. Power saving doesn't affect e2's conclusions. Stalls were slightly
 more frequent, but that's within e2's run-to-run spread from a single run per level, and
 conditions may have drifted through the evening.
+
+## Offered vs delivered (added 2026-11-29)
+
+`viewer_mbps` counts viewer traffic in `server.pcap`, which is captured on the laptop's
+USB link to the Pineapple, before the WiFi hop. UDP iperf3 sends at the requested rate
+whether or not the radio can carry it, so that column is the **offered** load. The ~94 Mbps
+at 20 streams also sits right at the USB adapter's 100 Mbps cap.
+
+What reached the viewer comes from two sources:
+
+- **The viewer's own iperf3 receiver reports**, recovered from laptop B's terminal
+  scrollback: `viewer0_agent_log.txt`, parsed into `viewer0_receiver.csv`. They cover
+  12 runs: r3 at every level, r2 at 8, 12 and 20, the `e2_v1_r2` redo, and all of the 20s.
+  The rest had scrolled off. `e2_v8_r2` has 7 of its 8 streams.
+- **The AP's bytes sent to the viewer** (`tx_bytes` in `ap_sta.csv`), now reported by
+  `analyze.py` as `viewer_ap_mbps` for every run.
+
+On the 11 complete runs, the AP count is 4–6% above the receiver total every time (it
+includes 802.11/LLC header bytes that iperf3 doesn't count). So the AP count is a reliable
+measure of delivery, and it exists for all runs, including e2t and e3.
+
+| Streams | Sent by server | Delivered by AP | Received by viewer (iperf3) | Viewer-side loss |
+|---|---|---|---|---|
+| 1 | 5.0 | 5.2 | 5.0 (r2, r3) | 0% |
+| 2 | 10.0 | 10.4 | 10.0 (r3) | 0.3% |
+| 4 | 20.0 | 20.4 | 19.2 (r3) | 3.7% |
+| 6 | 29.8 | 30.7 | 29.4 (r3) | 1.9% |
+| 8 | 39.9 | 34.9 | 33.5 (r3) | 16% |
+| 12 | 59.6–60.9 | 31.7–33.0 | 30.3–31.4 (r2, r3) | 47–49% |
+| 20 | 95–97 | 32.1–33.6 | 30.8–32.0 (r1–r3) | 66–68% |
+
+All values in Mbps, for the runs that have receiver reports. Window: while the server was
+sending to viewers.
 
 ## Limitations
 
@@ -118,7 +163,9 @@ conditions may have drifted through the evening.
   efficiently. Several viewer devices would add per-station overhead.
 - **UDP only.** TCP viewers send ACKs back up the channel, so each viewer device becomes
   another sender competing with the streamer. `e2t` tests this.
-- **No level above 20.** To go higher, raise the per-stream rate (`--viewer-mbps`).
+- **Levels above 8 add no delivered load.** Delivery tops out at ~33 Mbps from 8 streams on,
+  so 12 and 20 streams test a deeper AP queue, not more traffic on the air. Raising
+  `--viewer-mbps` wouldn't change that.
 
 ## Next
 
