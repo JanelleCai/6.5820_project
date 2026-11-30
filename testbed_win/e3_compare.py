@@ -35,6 +35,9 @@ for d in sorted(glob.glob(os.path.join(root, "e3_*_v*_r*"))):
         "chat_p50_ms_last15": per("chat_rtt_p50", 20, 34, np.median),
         "viewer_mbps_first20": per("viewer_mbps", 0, 19, np.mean),
         "viewer_mbps_last15": per("viewer_mbps", 20, 34, np.mean),
+        # viewer_mbps is what the server sent; viewer_ap_mbps is what the AP delivered over the air
+        "viewer_ap_mbps_first20": per("viewer_ap_mbps", 0, 19, np.mean) if "viewer_ap_mbps" in t else np.nan,
+        "viewer_ap_mbps_last15": per("viewer_ap_mbps", 20, 34, np.mean) if "viewer_ap_mbps" in t else np.nan,
         "chan_busy_pct_last15": per("chan_busy_pct", 20, 34, np.mean),
         "streamer_drop_s": ev.get("streamer_drop"), "chat_drop_s": ev.get("chat_drop")})
 tab = pd.DataFrame(rows)
@@ -42,7 +45,7 @@ tab.round(2).to_csv(os.path.join(root, "e3_summary.csv"), index=False)
 
 panels = [("streamer_goodput_mbps", "Streamer goodput (Mbps)", False),
           ("chat_rtt_p50", "Streamer chat RTT, median (ms, log scale)", True),
-          ("viewer_mbps", "Viewer download, total (Mbps)", False)]
+          ("viewer_ap_mbps", "Viewer download, sent by AP (Mbps)", False)]
 fig, axs = plt.subplots(len(panels), 1, figsize=(10, 8.2), sharex=True)
 for ax, (col, title, log) in zip(axs, panels):
     ax.set_title(title, loc="left", fontsize=10.5, color=INK, pad=6)

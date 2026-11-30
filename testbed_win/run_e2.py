@@ -12,10 +12,12 @@ Each run follows the runbook's 60 s script:
   start   run_server.sh e2_v<N>_r<k> auto <N> 6 <ap_if> auto, wait for 'recording run'
   t=0     streamer: iperf3 -c SERVER -p 5201 -u -b 6M -l 1200 -t 60
   t=20    N viewer streams spread evenly over the viewer devices; each stream is its own
-          iperf3 -c SERVER -p <5210, 5211, ...> -R -u -b 5M -t 35   (no -P: the Windows
+          iperf3 -c SERVER -p <5210, 5211, ...> -R -u -b 5M -t 35 --json   (no -P: the Windows
           iperf3 server hangs on UDP -R with -P > 1)
   end     run_server.sh stops itself 3 s after the streamer's test ends
-  after   leftover check, analyze.py on the run, short pause
+  after   each viewer stream's iperf3 report -> <run>/viewer<k>_<port>.json (what the viewer
+          actually received; server.pcap only shows what was sent), leftover check,
+          analyze.py on the run, short pause
 Plan order: r1 of every level, then r2 of every level, ... so slow drift hits every level
 equally. After each repeat, analyze.py --sweep -> <session>/sweep_r<k>/sweep.png.
 
@@ -157,18 +159,47 @@ def kill_leftovers(when):
 # ------------------------------------------------- laptop-side iperf3 (phones)
 def local_iperf(a, hub, vid, args):
     """Run iperf3 on the laptop and file the result in hub.done, like an agent would."""
-    tail = []
+    tail, out = [], []
     try:
         p = subprocess.Popen([a.iperf3, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, encoding="utf-8", errors="replace")
         for ln in p.stdout:
+            out.append(ln.rstrip())
             tail = (tail + [ln.rstrip()])[-12:]
         rc = p.wait()
     except OSError as e:
         rc, tail = -1, [f"could not start iperf3: {e}"]
+    done = {"done": vid, "rc": rc, "tail": tail}
+    if "--json" in args and out:
+        done["json"] = "\n".join(out)
     with hub.cv:
-        hub.done[vid] = {"done": vid, "rc": rc, "tail": tail}
+        hub.done[vid] = done
         hub.cv.notify_all()
+
+
+def iperf_error(res):
+    """Short reason for a failed iperf3 run: its JSON 'error' if it sent one, else its last lines."""
+    if res is None:
+        return "no result"
+    try:
+        err = json.loads(res.get("json") or "{}").get("error")
+    except ValueError:
+        err = None
+    return err or " / ".join(res["tail"][-2:])
+
+
+def save_viewer_reports(run_dir, res, vids):
+    """Write each viewer stream's iperf3 --json report into the run folder as
+    viewer<k>_<port>.json; analyze.py reads them as what the viewers actually received."""
+    n = 0
+    for vid, k in vids.items():
+        r = res.get(vid)
+        if r and r.get("json"):
+            port = vid.rsplit("/", 1)[-1].rsplit(":", 1)[-1]      # agent: .../5213, phone: .../ip:5211
+            with open(os.path.join(run_dir, f"viewer{k}_{port}.json"), "w", encoding="utf-8") as f:
+                f.write(r["json"])
+            n += 1
+    return n
 
 
 def check_phones(a):
@@ -255,7 +286,7 @@ def do_run(a, hub, session, run_name, n_streams):
                     launches.append((vid, k, lambda dur, vid=vid, k=k, port=port, mode=mode: hub.send(
                         f"viewer{k}", {"cmd": "run", "id": vid,
                                        "args": ["-c", a.server_ip, "-p", str(port), "-R", *mode,
-                                                "-t", str(dur)]})))
+                                                "-t", str(dur), "--json"]})))
                     port += 1
             else:
                 pport, ip = 5210 + k, a.phones[k - a.viewers]
@@ -263,7 +294,9 @@ def do_run(a, hub, session, run_name, n_streams):
                 vid = f"{run_name}/viewer{k}/{ip}:{pport}"
                 launches.append((vid, k, lambda dur, vid=vid, ip=ip, pport=pport, mode=mode: threading.Thread(
                     target=local_iperf, daemon=True,
-                    args=(a, hub, vid, ["-c", ip, "-p", str(pport), *mode, "-t", str(dur)])).start()))
+                    # --get-server-output: the phone is the receiver here, so pull its report back
+                    args=(a, hub, vid, ["-c", ip, "-p", str(pport), *mode, "-t", str(dur),
+                                        "--json", "--get-server-output"])).start()))
         # --ramp S: launches start evenly spread over S seconds (whole seconds), and each is
         # shortened so they all still end at viewer_start + viewer_duration (e3 "ramp")
         n = len(launches)
@@ -297,9 +330,12 @@ def do_run(a, hub, session, run_name, n_streams):
         port = vid.rsplit("/", 1)[-1]
         rcs.append(f"v{k}@{port}:{'?' if vr is None else vr['rc']}")
         if vr is None or vr["rc"] != 0:
-            row["notes"].append(f"viewer{k} port {port} iperf3 failed: " +
-                                ("no result" if vr is None else " / ".join(vr["tail"][-2:])))
+            row["notes"].append(f"viewer{k} port {port} iperf3 failed: " + iperf_error(vr))
     row["viewer_rcs"] = " ".join(rcs)
+    if row["folder"] and vids:
+        got = save_viewer_reports(os.path.join(HERE, "runs", row["folder"]), res, vids)
+        if got < len(vids):
+            row["notes"].append(f"viewer reports saved for {got} of {len(vids)} streams")
     for name in ["streamer"] + [f"viewer{k}" for k in set(vids.values()) if k < a.viewers]:
         hub.send(name, {"cmd": "kill"})            # in case anything is still running
 

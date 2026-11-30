@@ -8,17 +8,20 @@ The agent
   * keeps the chat probe client going (UDP 9999, same as `chat.py client`), named
     "streamer" or "viewer<k>";
   * connects to the server laptop's run_e2.py on TCP 9990 and runs iperf3 whenever
-    run_e2.py tells it to, then reports the exit code back.
+    run_e2.py tells it to, then reports the exit code back. When run_e2.py asks for
+    --json (viewer streams), the whole iperf3 report goes back too, run_e2.py files it in
+    the run folder, and a copy stays in iperf_logs/ next to this script.
 It reconnects by itself, so it can be started before or after run_e2.py and stay up
 across runs and experiments. Ctrl-C to quit (kills any iperf3 it started).
 
 Only needs Python 3 (standard library) and iperf3 on PATH (Linux: apt install iperf3;
 Termux: pkg install iperf3 python).
 """
-import argparse, json, select, socket, subprocess, sys, threading, time
+import argparse, json, os, select, socket, subprocess, sys, threading, time
 
 CTRL_PORT = 9990
 CHAT_PORT = 9999
+LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "iperf_logs")
 
 
 def log(msg):
@@ -64,8 +67,10 @@ class Agent:
 
     def run_iperf(self, sock, msg):
         argv = [self.a.iperf3] + msg["args"]
+        as_json = "--json" in argv
+        tag = msg["id"].split("/")[-1]
         log(f"run {msg['id']}: {' '.join(argv)}")
-        tail = []
+        tail, out = [], []
         try:
             p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  text=True, encoding="utf-8", errors="replace")
@@ -75,13 +80,24 @@ class Agent:
             self.procs.add(p)
             for ln in p.stdout:
                 ln = ln.rstrip()
-                print(f"   {msg['id'].split('/')[-1]} |", ln, flush=True)
+                if as_json:
+                    out.append(ln)              # one JSON document at the end; summarized below
+                else:
+                    print(f"   {tag} |", ln, flush=True)
                 tail = (tail + [ln])[-12:]
             rc = p.wait()
             self.procs.discard(p)
+        done = {"done": msg["id"], "rc": rc, "tail": tail}
+        if as_json and out:
+            done["json"] = "\n".join(out)
+            # keep a local copy too, so a dropped control link doesn't lose the receiver's numbers
+            os.makedirs(LOG_DIR, exist_ok=True)
+            with open(os.path.join(LOG_DIR, msg["id"].replace("/", "_") + ".json"), "w") as f:
+                f.write(done["json"])
+            print(f"   {tag} | {iperf_summary(done['json'])}", flush=True)
         log(f"run {msg['id']} finished, exit code {rc}")
         try:
-            self.send(sock, {"done": msg["id"], "rc": rc, "tail": tail})
+            self.send(sock, done)
         except OSError:
             pass
 
@@ -141,6 +157,22 @@ class Agent:
         finally:
             stop.set()
             self.kill()
+
+
+def iperf_summary(text):
+    """One line from an iperf3 --json report: what this end received (it's the receiver with -R)."""
+    try:
+        o = json.loads(text)
+    except ValueError:
+        return "iperf3 output was not JSON"
+    if o.get("error"):
+        return f"iperf3 error: {o['error']}"
+    end = o.get("end", {})
+    s = end.get("sum") if "lost_packets" in end.get("sum", {}) else end.get("sum_received", {})
+    line = f"received {s.get('bits_per_second', 0) / 1e6:.2f} Mbit/s over {s.get('seconds', 0):.1f} s"
+    if "lost_packets" in s:
+        line += f", lost {s['lost_packets']}/{s.get('packets', 0)} ({s.get('lost_percent', 0):.1f}%)"
+    return line
 
 
 def iperf3_version(exe):

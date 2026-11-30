@@ -9,6 +9,10 @@ Traffic classes are separated by port (see run_server.sh):
   streamer upload  = packets TO   port 5201          (client -> server)
   viewer download  = packets FROM ports 5210-5229    (server -> viewer, iperf3 -R)
                      or packets from the server TO ports 5210-5229 (server -> phone running iperf3 -s)
+  viewer_mbps is therefore what the server SENT (the wired side, before the WiFi hop).
+  What arrived: viewer_ap_mbps (AP's bytes sent to viewer stations, ap_sta.csv) and, for runs
+  that saved them, viewer_rx_mbps / viewer_rx_loss_pct (the viewers' own iperf3 reports,
+  viewer<k>_<port>.json).
   chat             = UDP port 9999, RTT from chat.csv. The headline chat metrics use the
                      streamer's own probes (client "streamer"); viewer devices' probes are
                      reported separately (chat_viewers_*), since an idle viewer's WiFi power
@@ -17,7 +21,7 @@ All times come from the server laptop's clock, so no cross-device sync is needed
 
 Requires: pip install dpkt pandas matplotlib
 """
-import argparse, glob, json, os, socket, sys
+import argparse, glob, json, os, re, socket, sys
 import dpkt
 import numpy as np
 import pandas as pd
@@ -103,6 +107,45 @@ def read_streamer_json(path):
     return pd.DataFrame(rows, columns=["t", "goodput_mbps", "loss_pct", "jitter_ms"])
 
 
+_IV_TEXT = re.compile(r"\[\s*\d+\]\s+([\d.]+)-([\d.]+)\s+sec\s+\S+ \w?Bytes\s+([\d.]+) ([KMG]?)bits/sec"
+                      r"(?:\s+[\d.]+ ms\s+(\d+)/(\d+))?")
+
+
+def read_viewer_reports(run):
+    """viewer<k>_<port>.json (saved by run_e2.py) -> {port: DataFrame start, mbps, lost, packets}
+    giving what that viewer stream actually RECEIVED each second:
+      agent viewers run iperf3 -R, so their own intervals are the receiver's;
+      phones are the iperf3 server, so their receiver report is server_output_text
+      (or server_output_json if the phone's server ran with --json)."""
+    out = {}
+    for path in glob.glob(os.path.join(run, "viewer*_*.json")):
+        port = int(os.path.splitext(path)[0].rsplit("_", 1)[-1])
+        try:
+            o = json.load(open(path, encoding="utf-8"))
+        except ValueError:
+            continue
+        rows = []
+        if o.get("server_output_json") or not o["start"]["test_start"].get("reverse"):
+            so = o.get("server_output_json")
+            if so:
+                for iv in so.get("intervals", []):
+                    s = iv["sum"]
+                    rows.append((s["start"], s["bits_per_second"] / 1e6, s.get("lost_packets"), s.get("packets")))
+            for m in _IV_TEXT.finditer(o.get("server_output_text", "")):
+                a, b = float(m[1]), float(m[2])
+                if b - a > 1.5:                       # the end-of-test summary line
+                    continue
+                mbps = float(m[3]) * {"": 1e-6, "K": 1e-3, "M": 1, "G": 1e3}[m[4]]
+                rows.append((a, mbps, m[5] and int(m[5]), m[6] and int(m[6])))
+        else:
+            for iv in o.get("intervals", []):
+                s = iv["sum"]
+                rows.append((s["start"], s["bits_per_second"] / 1e6, s.get("lost_packets"), s.get("packets")))
+        if rows:
+            out[port] = pd.DataFrame(rows, columns=["start", "mbps", "lost", "packets"]).astype(float)
+    return out
+
+
 def load_roles(run):
     for p in (os.path.join(run, "roles.csv"), "roles.csv"):
         if os.path.exists(p):
@@ -125,6 +168,28 @@ def per_second(run):
     df = df.fillna(0.0)
     df["viewer_flows"] = (pk[pk.cls == "viewer"].groupby("s")["key"].nunique()
                           .reindex(df.index, fill_value=0))
+
+    # What the viewers received, from their own iperf3 reports. Their clocks aren't synced to
+    # this laptop's, so each stream's interval 0 is placed at that port's first packet in
+    # server.pcap (the server starts sending the moment the stream starts).
+    vr = read_viewer_reports(run)
+    if vr:
+        parts = []
+        for port, r in vr.items():
+            first = pk.loc[(pk.cls == "viewer") & pk["key"].str.endswith(f":{port}"), "t"]
+            if not len(first):
+                continue
+            r = r.copy()
+            r["s"] = np.floor(float(first.min() - t0) + r["start"]).astype(int)   # pcap times are Decimal
+            parts.append(r)
+        if parts:
+            r = pd.concat(parts).groupby("s")[["mbps", "lost", "packets"]].sum(min_count=1)
+            df["viewer_rx_mbps"] = r["mbps"].reindex(df.index)
+            if r["packets"].notna().any():          # UDP only: TCP reports no packet counts
+                df["viewer_rx_lost"] = r["lost"].reindex(df.index)
+                df["viewer_rx_packets"] = r["packets"].reindex(df.index)
+                df["viewer_rx_loss_pct"] = (100 * df["viewer_rx_lost"] /
+                                            df["viewer_rx_packets"].replace(0, np.nan))
 
     sj = read_streamer_json(os.path.join(run, "streamer_iperf.json"))
     if sj is not None and len(sj):
@@ -180,6 +245,15 @@ def per_second(run):
         air = a.pivot_table(index="s", columns="role", values="air", aggfunc="sum")
         for r in air.columns:
             df[f"airtime_{r}_pct"] = air[r].reindex(df.index)
+        # What the AP actually sent over the air to the viewers. viewer_mbps (server.pcap) is
+        # what the server offered on the wired side; for UDP the AP drops whatever the radio
+        # can't carry, so only this one is "delivered". Checked against the viewers' own iperf3
+        # receiver reports (e2, 2026-11-27): it reads ~4.5% above them (802.11/LLC headers).
+        v = a[a["role"] == "viewer"].copy()
+        if len(v):
+            v["rate"] = v["d_tx_bytes"] * 8 / v.groupby("mac")["t"].diff() / 1e6
+            per_mac = v.groupby(["s", "mac"])["rate"].mean()
+            df["viewer_ap_mbps"] = per_mac.groupby(level=0).sum().reindex(df.index)
     return df, meta
 
 
@@ -244,7 +318,13 @@ def plot_timeline(df, meta, ev, out):
 
     ax = axs[0]; style(ax, "Throughput by class (Mbps)")
     ax.plot(x, gp, color=C["streamer"], lw=2, label="Streamer upload (goodput)")
-    ax.plot(x, df["viewer_mbps"], color=C["viewer"], lw=2, label="Viewer download (total)")
+    ax.plot(x, df["viewer_mbps"], color=C["viewer"], lw=1.2, ls=(0, (4, 2)),
+            label="Viewer download, sent by server")
+    if "viewer_ap_mbps" in df:
+        ax.plot(x, df["viewer_ap_mbps"], color=C["viewer"], lw=2, label="Viewer download, sent by AP")
+    if "viewer_rx_mbps" in df:
+        ax.plot(x, df["viewer_rx_mbps"], color=C["viewer"], lw=1.2, ls=(0, (1, 1.5)),
+                label="Viewer download, received (iperf3)")
     ax.axhline(target, color=C["streamer"], lw=1, ls=(0, (1, 2)))
     ax.annotate(f"streamer target {target} Mbps", (0, target), xytext=(2, 3),
                 textcoords="offset points", fontsize=8, color=INK2)
@@ -319,6 +399,10 @@ def steady(df, ev, meta):
            "streamer_loss_max_1s": w["streamer_loss_pct"].max() if has_loss else np.nan,
            "streamer_stall_s": int((wgp < STALL_FRAC * target).sum()),
            "viewer_mbps": w["viewer_mbps"].mean(),
+           "viewer_ap_mbps": w["viewer_ap_mbps"].mean() if "viewer_ap_mbps" in w else np.nan,
+           "viewer_rx_mbps": w["viewer_rx_mbps"].mean() if "viewer_rx_mbps" in w else np.nan,
+           "viewer_rx_loss_pct": (100 * w["viewer_rx_lost"].sum() / w["viewer_rx_packets"].sum()
+                                  if "viewer_rx_packets" in w and w["viewer_rx_packets"].sum() else np.nan),
            "chan_busy_pct": w["chan_busy_pct"].mean() if "chan_busy_pct" in w else np.nan}
     # chat percentiles over the raw probes in the window: a per-second p95 of ~5 probes is
     # really a max, so a median of those would misstate the tail
@@ -345,7 +429,7 @@ def plot_sweep(tab, out):
               ("streamer_loss_pct", "Streamer packet loss (%)", C["streamer"]),
               ("streamer_stall_s", f"Streamer stall seconds (< {STALL_FRAC:.0%} of target)", C["streamer"]),
               ("chat_rtt_p50", "Streamer chat RTT (ms): median, 95th pct (dashed)", C["chat"]),
-              ("viewer_mbps", "Viewer download, total (Mbps)", C["viewer"])]
+              ("viewer_mbps", "Viewer download (Mbps): sent by AP, by server (dashed)", C["viewer"])]
     if tab["chan_busy_pct"].notna().any():
         panels.append(("chan_busy_pct", "Channel busy (%)", INK))
     ncol = 3
@@ -363,6 +447,12 @@ def plot_sweep(tab, out):
             ax.plot(lv, med["chat_rtt_p95"], color=color, lw=1.2, ls=(0, (4, 2)),
                     marker="^", ms=5, mec="white", mew=1)
             ax.set_yscale("log")
+        elif col == "viewer_mbps" and tab.get("viewer_ap_mbps", pd.Series(dtype=float)).notna().any():
+            # solid = delivered over the air; the offered (server) line goes dashed
+            ax.lines[-1].set_linestyle((0, (4, 2))); ax.lines[-1].set_linewidth(1.2)
+            ax.plot(tab["viewer_streams"], tab["viewer_ap_mbps"], "s", ms=4, color=color, alpha=0.4, mew=0)
+            ax.plot(lv, med["viewer_ap_mbps"], color=color, lw=2, marker="s", ms=6, mec="white", mew=1.5)
+            ax.set_ylim(bottom=0)
         elif col == "streamer_goodput_pct":
             ax.axhline(STREAMER_FRAC * 100, color=INK2, lw=0.8, ls=(0, (1, 2)))
             ax.set_ylim(0, 110)
