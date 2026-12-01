@@ -1,0 +1,20 @@
+{
+ "viewers": 1,
+ "phones": [],
+ "iperf3": "C:\\Users\\janel\\AppData\\Local\\Microsoft\\WinGet\\Packages\\ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe\\iperf3.EXE",
+ "levels": "8",
+ "repeats": 1,
+ "first_repeat": 5,
+ "tcp": false,
+ "server_ip": "172.16.42.42",
+ "usb_if": "auto",
+ "ap_if": "wlan0-1",
+ "streamer_mbps": 6,
+ "viewer_mbps": 5,
+ "duration": 60,
+ "viewer_start": 20,
+ "viewer_duration": 35,
+ "pause": 10,
+ "ramp": 20,
+ "exp": "e3_ramp"
+}

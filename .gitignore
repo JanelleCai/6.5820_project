@@ -1,2 +1,5 @@
 .venv/
 __pycache__/
+testbed_win/iperf_logs/
+*.pcap
+*.pcapng

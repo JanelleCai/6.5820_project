@@ -1,0 +1,7 @@
+{
+ "viewers_on": 23.0,
+ "streamer_drop": 27.0,
+ "chat_baseline_ms": 2.45,
+ "chat_threshold_ms": 22.45,
+ "chat_drop": 27.0
+}

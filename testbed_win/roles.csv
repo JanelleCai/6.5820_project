@@ -1,2 +1,4 @@
-mac,role
-84:3a:4b:d6:da:4c,streamer
+mac,role,tag
+84:3a:4b:d6:da:4c,streamer,stris
+f0:9e:4a:38:6d:d2,viewer,cyqpy
+12:7f:9e:d6:2b:62,idle,phone
