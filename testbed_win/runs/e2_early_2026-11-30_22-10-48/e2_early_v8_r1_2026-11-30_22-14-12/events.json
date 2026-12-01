@@ -1,0 +1,8 @@
+{
+ "viewers_on": 6.0,
+ "late_join": 36.0,
+ "streamer_drop": 20.0,
+ "chat_baseline_ms": 7.6899999999999995,
+ "chat_threshold_ms": 27.689999999999998,
+ "chat_drop": 14.0
+}

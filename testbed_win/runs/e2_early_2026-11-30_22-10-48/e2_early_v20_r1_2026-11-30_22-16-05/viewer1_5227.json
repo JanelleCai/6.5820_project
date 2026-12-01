@@ -1,0 +1,26 @@
+{
+	"start":	{
+		"connected":	[],
+		"version":	"iperf 3.20",
+		"system_info":	"Darwin Mac.lan 25.2.0 Darwin Kernel Version 25.2.0: Tue Nov 18 21:09:45 PST 2025; root:xnu-12377.61.12~1/RELEASE_ARM64_T6030 arm64",
+		"timestamp":	{
+			"time":	"Tue, 01 Dec 2026 03:16:43 UTC",
+			"timesecs":	1796095003,
+			"timemillisecs":	1796095003472
+		},
+		"connecting_to":	{
+			"host":	"172.16.42.42",
+			"port":	5227
+		},
+		"cookie":	"2hn2sem6ftiwwtjfma3yj7nigu3ixkaqdq6a",
+		"target_bitrate":	5000000,
+		"fq_rate":	0,
+		"sock_bufsize":	0,
+		"sndbuf_actual":	9216,
+		"rcvbuf_actual":	786896
+	},
+	"intervals":	[],
+	"end":	{
+	},
+	"error":	"unable to read from stream socket: Operation not permitted"
+}
